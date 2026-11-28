@@ -1,127 +1,185 @@
-# Anonymous MoveGPT Repo
+# MoveGPT: A Scalable Foundation Model for Human Mobility Across Cities and Tasks
 
-This repository contains a minimal, anonymized training/evaluation pipeline for MoveGPT (Transformer + MoE) with optional city-level metadata conditioning.
+**Accepted at KDD 2027**
 
-## Files
+[Paper DOI](https://doi.org/10.1145/3862868.3871303) | [Code](https://github.com/WanjinVon/MoveGPT)
 
-- `model.py`
-  - Defines `Traj_Config` and `MoveGPT`.
-  - Core model: causal Transformer blocks + MoE FFN + modality residual experts.
-  - Shared location-feature encoder (`Vocab_emb`) builds token embeddings from per-location features (POI / geo / pop).
-  - Output heads:
-    - location prediction via cosine-similarity against a per-city candidate vocabulary embedding table
-    - next time-bin prediction (48-way)
+Wanjin Feng¹, Chonghua Han¹, Yuan Yuan²*, Jingtao Ding¹, Haoyu He³, Qi R. Wang³, Yong Li¹*
 
-- `dataloader.py`
-  - `TrajDataset`: loads per-city trajectory text files and returns tensors:
-    `x, y, ts_his, day_his, ts_next_target, city`
-  - `CityBatchDistributedSampler`: constructs *city-homogeneous* batches for DDP, so each batch contains samples from one city only.
-  - `build_city_batch_dataloader`: helper to build a `DataLoader` using the batch sampler.
+¹ Tsinghua University · ² New York University · ³ Northeastern University  
+*Corresponding authors.
 
-- `utils.py`
-  - Training loop with early stopping: `train_stop_ddp(...)`
-  - Validation: `validate_epoch_ddp(...)` (per-city Acc@1 + overall mean)
-  - Final test stage: `test_epoch_ddp(...)` (per-city and overall loc@{1,3,5,10})
-  - Includes vocabulary/meta caching utilities used by train/val/test.
+## Overview
 
-- `train_ddp.py`
-  - Entry point for distributed training (torchrun / NCCL).
-  - Auto-infers city sets from dataset folders and vocab files when `--city` / `--target_city` are omitted.
-  - Runs:
-    1) training with early stopping
-    2) final test stage using the best checkpoint
+MoveGPT learns a shared mobility backbone that can be reused across cities and tasks. Cities have different location vocabularies, urban environments, and mobility patterns. MoveGPT addresses these differences by representing locations through shared features and retrieving predictions from each city's candidate locations.
 
-## Environment
+The model combines:
 
-- Python 3.9+
-- PyTorch (CUDA build recommended)
-- Recommended packages:
-  - numpy, tqdm
+- **A unified multimodal location encoder** that represents locations using points of interest (POIs), geographic features, and popularity.
+- **A GPT-style causal Transformer with dynamic retrieval** that models mobility histories and scores city-specific candidates without a fixed global location vocabulary.
+- **Modality-Residual Augmentation Mixture-of-Experts (MRA-MoE)** for context-adaptive multimodal fusion.
+- **Bounded city-conditioned LayerNorm (CityLN)** for cross-city calibration.
 
-Example install:
+Pretraining jointly optimizes next-location prediction and an auxiliary next-time-bin objective.
+
+## Experiments in the paper
+
+The study covers **51 cities across seven countries** and **five mobility tasks**. Models are pretrained on U.S. mobility data and evaluated on both familiar and unseen cities.
+
+| Task | Evaluation |
+| --- | --- |
+| Next-location prediction | In-domain prediction and zero-shot transfer to unseen cities |
+| Trajectory generation | Radius-conditioned generation |
+| Long-horizon forecasting | Autoregressive prediction over extended horizons |
+| Anomaly detection | Identification of anomalous mobility trajectories |
+| Next-visit interval prediction | Temporal transfer from the pretrained backbone |
+
+The five main U.S. zero-shot targets are Raleigh, Omaha, Minneapolis, Virginia Beach, and Oakland. International evaluation covers Tokyo (Japan), Moscow (Russia), São Paulo (Brazil), Mumbai (India), Sydney (Australia), and Nairobi (Kenya).
+
+## Repository contents
+
+This release provides the core MoveGPT model, distributed training, and next-location evaluation. The downstream experiments described in the paper use additional task-specific pipelines that are not included in this release.
+
+| File | Purpose |
+| --- | --- |
+| `model.py` | Multimodal location encoder, Transformer, MRA-MoE, CityLN, and prediction heads |
+| `dataloader.py` | Trajectory loading and city-homogeneous batch sampling |
+| `train_ddp.py` | Distributed training entry point and final test evaluation |
+| `utils.py` | Training loop, early stopping, evaluation, and feature caching |
+
+Trajectory data, precomputed location features, city descriptors, and pretrained checkpoints are not bundled with the code.
+
+## Installation
+
+Use Python 3.9 or later and a CUDA-enabled PyTorch installation. The training entry point uses `torchrun` with the NCCL backend and requires an NVIDIA GPU.
+
 ```bash
+git clone https://github.com/WanjinVon/MoveGPT.git
+cd MoveGPT
 pip install torch numpy tqdm
 ```
 
-## Dataset Layout
+Choose a PyTorch build compatible with your CUDA environment.
 
-Point `--data_root` to a directory with this structure:
+## Data preparation
 
+Provide trajectory splits, location features, and city descriptors under one data directory. Use the same city identifier in filenames and command-line arguments.
+
+```text
+data/
+├── train/
+│   ├── NewYork_train.txt
+│   └── ...
+├── val/
+│   ├── NewYork_val.txt
+│   └── ...
+├── test/
+│   ├── NewYork_test.txt
+│   └── ...
+├── location_feature/
+│   ├── NewYork_vocab.npy
+│   └── ...
+└── city_meta/
+    ├── NewYork_meta.npy
+    └── ...
 ```
-data_root/
-  train/              # trajectory txt files
-  val/                # trajectory txt files
-  test/               # trajectory txt files
-  location_feature/   # per-city vocab features
-  city_meta/          # per-city meta vectors
-```
 
-### Trajectory text format
+### Trajectories
 
-Each line:
-```
+Each line contains a user identifier followed by a sequence of visits:
+
+```text
 <user_id> <loc,day,time;loc,day,time;...>
 ```
 
-- `loc` is an integer location id.
-- `day` is 1..7 (0 will be mapped to 7).
-- `time` is an integer time-bin (expected 0..47).
-- The loader pads to length `T+1` and uses `0` as padding token.
-- Location ids are shifted by `+2` to reserve special ids.
+For example:
 
-### Location feature vocab
+```text
+user_001 0,1,16;3,1,18;7,1,20
+```
 
-For each city, provide:
-- `location_feature/{city}_vocab.npy`
+- `loc`: a zero-based row index in the city's location feature array.
+- `day`: day index from 1 to 7. The loader maps 0 to 7.
+- `time`: half-hour slot from 0 to 47.
 
-This is a 2D array `[num_locations, feature_dim]` containing per-location features.
-The pipeline pads **two rows** of zeros at the top to match the `+2` id offset.
+The loader shifts location IDs by two to reserve special IDs and uses zero for padding. It constructs input and next-visit target sequences from trajectories padded to length `T + 1`.
 
-### City meta
+For the paper's data protocol, use 500 m spatial grids, three-day trajectory windows, at least 14 visits per trajectory, and user-disjoint training, validation, and test splits. See the paper for the full preprocessing procedure.
 
-For each city, provide:
-- `city_meta/{city}_meta.npy`
+### Location features
 
-This must be a 1D vector of length **47** (float32 recommended).
+Store each city's features in `location_feature/{city}_vocab.npy` as a two-dimensional array with one row per location. The encoder reads the following columns using zero-based indexing:
 
-## Training (DDP)
+| Feature | Array slice |
+| --- | --- |
+| POI features, 34 dimensions | `[:, 0:34]` |
+| Geographic features, 2 dimensions | `[:, 68:70]` |
+| Popularity rank, values 0–7 | `[:, -1]` |
 
-Run with torchrun (example with 4 GPUs):
+Preserve these column positions when preparing the array. The pipeline adds two zero rows to align features with the shifted location IDs, so input arrays should contain only the original location rows.
+
+### City descriptors
+
+Store a 47-dimensional floating-point vector in `city_meta/{city}_meta.npy` for each city used by the pipeline. This descriptor summarizes the city's spatial distribution and POI composition. Its construction is described in the paper's implementation details.
+
+## Training and evaluation
+
+The following example trains on New York, Los Angeles, Chicago, Houston, and Phoenix using four GPUs. Prepare all five cities in the data directory before running it.
+
 ```bash
 torchrun --nproc-per-node=4 --master_port=12345 train_ddp.py \
   --data_root ./data \
   --runs_root ./runs \
+  --city NewYork LosAngeles Chicago Houston Phoenix \
+  --target_city NewYork LosAngeles Chicago Houston Phoenix \
   --B 32 --T 144 \
-  --n_layer 4 --n_head 4 --n_embd 256 \
+  --n_layer 6 --n_head 4 --n_embd 128 \
   --epoch 50 --lr 3e-4 \
   --vocab_on_gpu
 ```
 
-Notes:
-- If `--city` and `--target_city` are omitted, they are inferred automatically:
-  - primary source: `location_feature/*_vocab.npy`
-  - secondary source: `{train,val,test}` folder contents
-- Logs and checkpoints are written under:
-  - `runs_root/<run_name>/logs/`
-  - `runs_root/<run_name>/ckpt/`
+Set `--nproc-per-node=1` to use a single GPU. The optional `--vocab_on_gpu` flag caches vocabulary features on the GPU and can be omitted when GPU memory is limited.
 
-## Outputs
+`--city` specifies training cities. `--target_city` specifies cities used for validation and final testing. The example uses the same cities for both, corresponding to in-domain evaluation. If omitted, city lists are inferred from the data directory.
 
-Under `runs_root/<run_name>/`:
+The command explicitly uses the paper's six-layer configuration. The paper uses embedding dimension 128 for in-domain prediction and next-visit interval prediction, and 256 for data scaling and other experiments unless varied in the model-scaling study. Other shared settings include four attention heads, maximum trajectory length 144, batch size 32, and AdamW with learning rate `3e-4`.
 
-- `run_meta.json` : run configuration and inferred city lists
-- `logs/train.tsv`
-- `logs/val_<city>.tsv`
-- `logs/val_overall.tsv`
-- `ckpt/best_<city>.pth`
-- `ckpt/best_overall_acc.pth`
-- `ckpt/last.pth`
-- `logs/test.tsv`
-- `logs/test_summary.json`
+Training includes validation-based early stopping. The script then evaluates `best_overall_acc.pth` on the test split and reports next-location Acc@1, Acc@3, Acc@5, and Acc@10. Validation's overall score averages city scores equally, while the overall test score pools valid prediction targets across cities.
 
-## Reproducibility
+### Outputs
 
-Use `--seed` to control RNG seeds. The training script sets deterministic flags for CuDNN.
+Each run writes its configuration, logs, and checkpoints under `--runs_root`:
+
+```text
+runs/<run_name>/
+├── run_meta.json
+├── logs/
+│   ├── train.tsv
+│   ├── val_<city>.tsv
+│   ├── val_overall.tsv
+│   ├── test.tsv
+│   └── test_summary.json
+└── ckpt/
+    ├── best_<city>.pth
+    ├── best_overall_acc.pth
+    └── last.pth
+```
+
+## Citation
+
+If you use MoveGPT in your research, please cite:
+
+```bibtex
+@inproceedings{feng2027movegpt,
+  author    = {Feng, Wanjin and Han, Chonghua and Yuan, Yuan and
+               Ding, Jingtao and He, Haoyu and Wang, Qi R. and Li, Yong},
+  title     = {{MoveGPT}: A Scalable Foundation Model for Human Mobility Across Cities and Tasks},
+  booktitle = {Proceedings of the 33rd ACM SIGKDD Conference on Knowledge Discovery and Data Mining V.1},
+  year      = {2027},
+  publisher = {Association for Computing Machinery},
+  doi       = {10.1145/3862868.3871303}
+}
+```
 
 ## License
 
